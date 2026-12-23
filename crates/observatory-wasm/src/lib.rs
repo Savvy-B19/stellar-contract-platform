@@ -8,6 +8,7 @@
 //! CI. Ordering of imports, exports, and custom sections follows module order,
 //! which is meaningful for WASM.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -20,7 +21,7 @@ use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmparser::{
-    CompositeInnerType, ElementItems, ExternalKind, KnownCustom, Parser, Payload, TypeRef,
+    CompositeInnerType, ElementItems, ExternalKind, KnownCustom, Name, Parser, Payload, TypeRef,
     Validator,
 };
 
@@ -47,6 +48,9 @@ pub const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Maximum number of `producers` entries retained across all categories.
 pub const MAX_PRODUCER_ENTRIES: usize = 64;
+
+/// Maximum number of function or type names retained from the name section.
+pub const MAX_NAME_ENTRIES: usize = 256;
 
 /// Preamble that identifies a WebAssembly component-model binary.
 ///
@@ -203,6 +207,12 @@ pub struct WasmReport {
     pub custom_sections: Vec<CustomSectionInfo>,
     /// Build provenance from the `producers` section, when present and valid.
     pub producers: Option<ProducersInfo>,
+    /// Module name from the WASM name custom section.
+    pub module_name: Option<String>,
+    /// Function index to name mappings, bounded by [`MAX_NAME_ENTRIES`].
+    pub function_names: Option<BTreeMap<u32, String>>,
+    /// Type index to name mappings, bounded by [`MAX_NAME_ENTRIES`].
+    pub type_names: Option<BTreeMap<u32, String>>,
     /// Total byte size of the code section.
     pub code_section_bytes: usize,
     /// Whether a `contractspecv0` section is present.
@@ -317,6 +327,9 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
         exports: Vec::new(),
         custom_sections: Vec::new(),
         producers: None,
+        module_name: None,
+        function_names: None,
+        type_names: None,
         code_section_bytes: 0,
         has_contract_spec: false,
         contract_spec_bytes: None,
@@ -497,6 +510,13 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                         report.truncated |= truncated;
                     }
                 }
+                if let KnownCustom::Name(reader) = section.as_known() {
+                    let (module, functions, types, truncated) = collect_name_section(reader);
+                    report.module_name = module;
+                    report.function_names = functions;
+                    report.type_names = types;
+                    report.truncated |= truncated;
+                }
                 report
                     .custom_sections
                     .push(CustomSectionInfo { name, size });
@@ -659,7 +679,74 @@ pub fn artifact_fingerprint_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Decode `producers` entries, bounding the total retained.
+/// Decode `name` entries, bounding the total retained.
+fn collect_name_section(
+    reader: wasmparser::NameSectionReader<'_>,
+) -> (
+    Option<String>,
+    Option<BTreeMap<u32, String>>,
+    Option<BTreeMap<u32, String>>,
+    bool,
+) {
+    let mut module = None;
+    let mut functions = BTreeMap::new();
+    let mut types = BTreeMap::new();
+    let mut truncated = false;
+
+    for subsection in reader {
+        let subsection = match subsection {
+            Ok(subsection) => subsection,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        };
+        match subsection {
+            Name::Module { name, .. } => module = Some(name.to_string()),
+            Name::Function(map) => {
+                for naming in map {
+                    let naming = match naming {
+                        Ok(naming) => naming,
+                        Err(_) => {
+                            truncated = true;
+                            break;
+                        }
+                    };
+                    if functions.len() >= MAX_NAME_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    functions.insert(naming.index, naming.name.to_string());
+                }
+            }
+            Name::Type(map) => {
+                for naming in map {
+                    let naming = match naming {
+                        Ok(naming) => naming,
+                        Err(_) => {
+                            truncated = true;
+                            break;
+                        }
+                    };
+                    if types.len() >= MAX_NAME_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    types.insert(naming.index, naming.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        module,
+        (!functions.is_empty()).then_some(functions),
+        (!types.is_empty()).then_some(types),
+        truncated,
+    )
+}
+
 fn collect_producers(reader: wasmparser::ProducersSectionReader<'_>) -> (ProducersInfo, bool) {
     let mut info = ProducersInfo::default();
     let mut total = 0usize;
